@@ -1,0 +1,605 @@
+#!/usr/bin/env bash
+# usb-turbo — fast, safe copies to USB drives.
+# Checks the link speed, copies with progress and resume, flushes the write cache,
+# verifies, ejects, and backs up folders automatically when a drive is plugged in.
+# https://github.com/bala727/usb-turbo
+set -Eeuo pipefail
+
+VERSION=1.0.0
+PROG=usb-turbo
+SYS=${USB_TURBO_SYSFS:-/sys}
+CONF_DIR=${XDG_CONFIG_HOME:-$HOME/.config}/usb-turbo
+AUTO_CONF=$CONF_DIR/auto.conf
+FAT_MAX=4294967295 # largest file FAT32 can hold: 4 GiB - 1
+SEP=$'\x1f'
+BENCH_FILE=""
+
+if [[ -t 1 ]]; then
+    BOLD=$'\e[1m' DIM=$'\e[2m' RED=$'\e[31m' GREEN=$'\e[32m' YELLOW=$'\e[33m' RESET=$'\e[0m'
+else
+    BOLD='' DIM='' RED='' GREEN='' YELLOW='' RESET=''
+fi
+
+# ---------- output -----------------------------------------------------------
+info() { printf '%s\n' "$*"; }
+ok()   { printf '%s✔%s %s\n' "$GREEN" "$RESET" "$*"; }
+note() { printf '  %s! %s%s\n' "$YELLOW" "$*" "$RESET"; }
+warn() { printf '%swarning:%s %s\n' "$YELLOW" "$RESET" "$*" >&2; }
+die()  { printf '%serror:%s %s\n' "$RED" "$RESET" "$*" >&2; exit 1; }
+
+human() { numfmt --to=iec --suffix=B --format='%.1f' "$1" 2>/dev/null || printf '%sB' "$1"; }
+need()  { command -v "$1" >/dev/null || die "'$1' is required. Install it with: sudo apt install $2"; }
+now_ns() { date +%s%N; }
+rate()  { awk -v b="$1" -v ns="$2" 'BEGIN { if (ns < 1) ns = 1; printf "%.0f", b * 1e9 / ns }'; }
+clock() { local s=$(($1 / 1000000000)); printf '%d:%02d:%02d' $((s / 3600)) $((s % 3600 / 60)) $((s % 60)); }
+free_bytes() { df -P -B1 -- "$1" | awk 'NR == 2 { print $4 }'; }
+
+desktop_notify() {
+    if command -v notify-send >/dev/null; then notify-send -a "$PROG" "$1" "$2" 2>/dev/null || true; fi
+}
+
+# ---------- USB drives (read from sysfs) -------------------------------------
+read_attr() {
+    local v=""
+    if [[ -r $1 ]]; then v=$(<"$1"); fi
+    v=${v#"${v%%[![:space:]]*}"}
+    v=${v%"${v##*[![:space:]]}"}
+    printf '%s' "$v"
+}
+
+# Names of the block devices that sit on a USB bus (sdb, sdc …).
+usb_disks() {
+    local d
+    for d in "$SYS"/block/*; do
+        if [[ -e $d && $(readlink -f -- "$d") == */usb[0-9]*/* ]]; then basename -- "$d"; fi
+    done
+    return 0
+}
+
+# usb_dev_dir <disk>: the sysfs folder of the USB device behind a disk (it holds speed and version).
+usb_dev_dir() {
+    local p root
+    root=$(readlink -f -- "$SYS")
+    p=$(readlink -f -- "$SYS/block/$1") || return 1
+    while [[ $p == "$root"/* ]]; do
+        if [[ -f $p/idVendor && -f $p/speed ]]; then
+            echo "$p"
+            return 0
+        fi
+        p=${p%/*}
+    done
+    return 1
+}
+
+# disk_of <device|partition|folder>: the whole-disk name, e.g. /dev/sdb1 → sdb, /media/me/STICK → sdb.
+disk_of() {
+    local t=$1 name
+    if [[ -d $t ]]; then
+        need findmnt util-linux
+        t=$(findmnt -no SOURCE -T "$t") || die "cannot find the device that holds $1"
+    fi
+    name=${t#/dev/}
+    [[ -n $name && -e $SYS/class/block/$name ]] || die "$1 is not a drive (expected something like /dev/sdb or a folder on the drive)"
+    if [[ -f $SYS/class/block/$name/partition ]]; then
+        name=$(basename -- "$(dirname -- "$(readlink -f -- "$SYS/class/block/$name")")")
+    fi
+    echo "$name"
+}
+
+# parts <disk>: one line per device on the disk: NAME, FSTYPE, LABEL, MOUNTPOINT (separated by \x1f).
+parts() {
+    local line
+    lsblk -Pno NAME,FSTYPE,LABEL,MOUNTPOINT "/dev/$1" 2>/dev/null | while IFS= read -r line; do
+        printf '%s\x1f%s\x1f%s\x1f%s\n' "$(kv NAME "$line")" "$(kv FSTYPE "$line")" "$(kv LABEL "$line")" "$(kv MOUNTPOINT "$line")"
+    done
+}
+kv() {
+    local v
+    v=$(sed -n "s/\(^\|.* \)$1=\"\([^\"]*\)\".*/\2/p" <<<"$2")
+    printf '%b' "$v" # lsblk writes spaces in paths as \x20
+}
+
+speed_label() {
+    case $1 in
+        1.5) echo "USB 1.0 (1.5 Mbps)" ;;
+        12) echo "USB 1.1 (12 Mbps)" ;;
+        480) echo "USB 2.0 (480 Mbps)" ;;
+        5000) echo "USB 3.2 Gen 1 (5 Gbps)" ;;
+        10000) echo "USB 3.2 Gen 2 (10 Gbps)" ;;
+        20000) echo "USB 3.2 Gen 2x2 (20 Gbps)" ;;
+        '') echo "unknown speed" ;;
+        *) if [[ $1 =~ ^[0-9]+$ ]] && (($1 > 20000)); then echo "USB4 ($(($1 / 1000)) Gbps)"; else echo "$1 Mbps"; fi ;;
+    esac
+}
+
+# link_of <folder|device>: link speed of the USB drive it is on; prints nothing if it is not on USB.
+link_of() {
+    local d dir
+    d=$(disk_of "$1" 2>/dev/null) || return 0
+    dir=$(usb_dev_dir "$d") || return 0
+    speed_label "$(read_attr "$dir/speed")"
+}
+
+speed_advice() { # <link Mbps> <drive USB version>
+    local mbps=${1%.*} major=${2%%.*}
+    [[ $mbps =~ ^[0-9]+$ ]] || return 0
+    if ((mbps <= 480)); then
+        if [[ $major =~ ^[0-9]+$ ]] && ((major >= 3)); then
+            note "This USB 3 drive is running at USB 2 speed (about 40 MB/s at most). Plug it into a USB 3 port (often blue or marked SS) or use a USB 3 cable."
+        else
+            note "This is a USB 2 drive: expect about 30-40 MB/s at best."
+        fi
+    fi
+}
+
+cmd_devices() {
+    local disks d dir speed ver model size name fs label mnt fat
+    mapfile -t disks < <(usb_disks)
+    if ((${#disks[@]} == 0)); then
+        info "No USB drives found."
+        return 1
+    fi
+    for d in "${disks[@]}"; do
+        dir=$(usb_dev_dir "$d") || continue
+        speed=$(read_attr "$dir/speed")
+        ver=$(read_attr "$dir/version")
+        ver=${ver%0} # 3.20 → 3.2
+        model="$(read_attr "$dir/manufacturer") $(read_attr "$dir/product")"
+        model=${model# }
+        [[ -n ${model// /} ]] || model="Unknown drive"
+        size=$(read_attr "$SYS/block/$d/size")
+        size=$((${size:-0} * 512))
+        printf '%s/dev/%s%s  %s  %s\n' "$BOLD" "$d" "$RESET" "$model" "$(human "$size")"
+        printf '  %sport%s %s   %slink%s %s   %sdrive%s USB %s\n' \
+            "$DIM" "$RESET" "${dir##*/}" "$DIM" "$RESET" "$(speed_label "$speed")" "$DIM" "$RESET" "${ver:-?}"
+        fat=false
+        while IFS=$SEP read -r name fs label mnt; do
+            [[ -n $fs ]] || continue
+            printf '  %-10s %-6s %-14s %s\n' "$name" "$fs" "${label:--}" "${mnt:-not mounted}"
+            if [[ $fs == vfat || $fs == msdos ]]; then fat=true; fi
+        done < <(parts "$d")
+        speed_advice "$speed" "$ver"
+        if $fat; then
+            note "FAT32 cannot hold files of 4 GB or more. Reformat as exFAT if you need to copy big files."
+        fi
+        echo
+    done
+}
+
+# ---------- copy -------------------------------------------------------------
+dirty_bytes() { awk '/^(Dirty|Writeback):/ { kb += $2 } END { printf "%.0f", kb * 1024 }' /proc/meminfo; }
+
+# Wait until everything written to the drive has really reached it.
+flush() {
+    local pid
+    sync -f -- "$1" &
+    pid=$!
+    if [[ -t 1 ]]; then
+        while kill -0 "$pid" 2>/dev/null; do
+            printf '\r  flushing to the drive: %s left    ' "$(human "$(dirty_bytes)")"
+            sleep 0.5
+        done
+        printf '\r%60s\r' ''
+    fi
+    wait "$pid" || die "flushing to $1 failed: was the drive unplugged?"
+}
+
+verify_copy() { # <dest> <sources...>
+    local dest=$1 s out line
+    shift
+    info "Verifying: re-reading the copies from the drive…"
+    for s in "$@"; do
+        # Drop the copies from the page cache so the checksums come from the drive itself.
+        find "$dest/${s##*/}" -type f -exec sh -c 'for f; do dd if="$f" iflag=nocache count=0 status=none; done' sh {} + 2>/dev/null || true
+    done
+    out=$(rsync -r -c -n --out-format='%n' -- "$@" "$dest/" | grep -v -e '/$' -e '^skipping ' || true)
+    if [[ -n $out ]]; then
+        warn "these files do not match the source:"
+        while IFS= read -r line; do printf '  %s\n' "$line"; done <<<"$out" >&2
+        return 1
+    fi
+    ok "Verified: every file matches the source."
+}
+
+cmd_copy() {
+    local dry=false verify=false notify=false args=() i
+    while (($#)); do
+        case $1 in
+            -n | --dry-run) dry=true ;;
+            --verify) verify=true ;;
+            --notify) notify=true ;;
+            --) shift; args+=("$@"); break ;;
+            -*) die "unknown option for copy: $1" ;;
+            *) args+=("$1") ;;
+        esac
+        shift
+    done
+    ((${#args[@]} >= 2)) || die "usage: $PROG copy SOURCE... DEST"
+    need rsync rsync
+
+    local dest=${args[-1]}
+    local srcs=("${args[@]:0:${#args[@]}-1}")
+    [[ -d $dest ]] || die "destination folder does not exist: $dest"
+    [[ -w $dest ]] || die "destination is not writable: $dest"
+    for i in "${!srcs[@]}"; do
+        [[ -e ${srcs[i]} || -L ${srcs[i]} ]] || die "no such file or folder: ${srcs[i]}"
+        # like cp -r: "photos/" copies the folder itself, not just its contents
+        [[ ${srcs[i]} == / ]] || srcs[i]=${srcs[i]%/}
+    done
+
+    local fs opts
+    fs=$(findmnt -no FSTYPE -T "$dest" 2>/dev/null || true)
+    opts=(-r -t --partial --append-verify --no-inc-recursive)
+    case $fs in
+        # No symlinks or permissions there, and FAT keeps times to 2 seconds only.
+        vfat | msdos | exfat | ntfs | ntfs3 | fuseblk) opts+=(--modify-window=2) ;;
+        *) opts+=(-l -p) ;;
+    esac
+
+    if [[ $fs == vfat || $fs == msdos ]]; then
+        local big
+        big=$(find "${srcs[@]}" -type f -size +4194303k -printf '%s\t%p\n' | awk -F'\t' -v m="$FAT_MAX" '$1 > m { print "  " $2 }')
+        [[ -z $big ]] || die "$(printf 'these files are 4 GB or larger and cannot be stored on a FAT32 drive:\n%s\nReformat the drive as exFAT, or leave them out.' "$big")"
+    fi
+
+    local stats bytes files free link
+    stats=$(LC_ALL=C rsync "${opts[@]}" --dry-run --stats -- "${srcs[@]}" "$dest/") || die "rsync could not read the sources"
+    bytes=$(awk -F': ' '/^Total transferred file size/ { gsub(/[^0-9]/, "", $2); print $2 }' <<<"$stats")
+    files=$(awk -F': ' '/^Number of regular files transferred/ { gsub(/[^0-9]/, "", $2); print $2 }' <<<"$stats")
+    bytes=${bytes:-0} files=${files:-0}
+    free=$(free_bytes "$dest")
+    link=$(link_of "$dest")
+
+    info "Copying $files file(s), $(human "$bytes") to $dest${fs:+ ($fs)}${link:+, link $link}"
+    if ((bytes > free)); then
+        die "not enough space on $dest: need $(human "$bytes"), $(human "$free") free"
+    fi
+    if $dry; then
+        info "Dry run: nothing was copied."
+        return 0
+    fi
+
+    local progress=() t0 ns rc=0
+    if [[ -t 1 ]]; then progress=(--info=progress2 --human-readable); fi
+    trap 'echo; warn "interrupted. Run the same command again to resume."; exit 130' INT
+    t0=$(now_ns)
+    rsync "${opts[@]}" "${progress[@]}" -- "${srcs[@]}" "$dest/" || rc=$?
+    if ((rc != 0)); then
+        if $notify; then desktop_notify "Copy failed" "rsync exit $rc while copying to $dest"; fi
+        die "rsync failed (exit $rc). Fix the problem and run the same command again to resume."
+    fi
+    flush "$dest"
+    ns=$(($(now_ns) - t0))
+    trap - INT
+    ok "Copied $files file(s), $(human "$bytes") in $(clock "$ns") ($(human "$(rate "$bytes" "$ns")")/s, flush included)"
+
+    if $verify && ! verify_copy "$dest" "${srcs[@]}"; then
+        if $notify; then desktop_notify "Copy verification failed" "Some files on $dest do not match"; fi
+        exit 3
+    fi
+    if $notify; then desktop_notify "Copy finished" "$files file(s), $(human "$bytes") copied to $dest"; fi
+    if [[ -n $link ]]; then info "To unplug safely: $PROG eject \"$dest\""; fi
+}
+
+# ---------- eject / reset ----------------------------------------------------
+cmd_eject() {
+    (($# == 1)) || die "usage: $PROG eject DEVICE|FOLDER"
+    local disk name fs label mnt
+    disk=$(disk_of "$1")
+    usb_dev_dir "$disk" >/dev/null || die "/dev/$disk is not a USB drive; refusing to power it off"
+    need udisksctl udisks2
+    info "Flushing writes…"
+    sync
+    while IFS=$SEP read -r name fs label mnt; do
+        if [[ -n $mnt ]]; then
+            udisksctl unmount -b "/dev/$name" >/dev/null ||
+                die "could not unmount $mnt. Close any program or terminal using it (list them with: fuser -vm '$mnt') and try again."
+            info "Unmounted $mnt"
+        fi
+    done < <(parts "$disk")
+    udisksctl power-off -b "/dev/$disk" || die "could not power off /dev/$disk"
+    ok "/dev/$disk is safe to unplug."
+}
+
+cmd_reset() {
+    local dry=false force=false target="" port d dir name fs label mnt
+    while (($#)); do
+        case $1 in
+            -n | --dry-run) dry=true ;;
+            -f | --force) force=true ;;
+            -*) die "unknown option for reset: $1" ;;
+            *) target=$1 ;;
+        esac
+        shift
+    done
+    [[ -n $target ]] || die "usage: $PROG reset DEVICE|PORT [--dry-run] [--force]   (PORT as shown by '$PROG devices', e.g. 2-1)"
+
+    if [[ $target =~ ^[0-9]+-[0-9]+(\.[0-9]+)*$ ]]; then
+        port=$target
+        [[ -e $SYS/bus/usb/devices/$port ]] || die "no USB device at port $port (see '$PROG devices')"
+    else
+        d=$(disk_of "$target")
+        dir=$(usb_dev_dir "$d") || die "/dev/$d is not a USB drive"
+        port=${dir##*/}
+    fi
+
+    # Resetting a port drops every drive on it (and behind a hub on it): never do that to a mounted one.
+    if ! $force; then
+        for d in $(usb_disks); do
+            dir=$(usb_dev_dir "$d") || continue
+            [[ ${dir##*/} == "$port" || ${dir##*/} == "$port".* ]] || continue
+            while IFS=$SEP read -r name fs label mnt; do
+                if [[ -n $mnt ]]; then
+                    die "/dev/$name is mounted at $mnt. Eject it first ($PROG eject '$mnt'), or use --force if you accept losing unsaved data."
+                fi
+            done < <(parts "$d")
+        done
+    fi
+
+    if $dry; then
+        info "Would reset USB port $port."
+        return 0
+    fi
+    local drv=$SYS/bus/usb/drivers/usb
+    [[ -w $drv/unbind ]] || die "resetting a port needs root: sudo $PROG reset $target"
+    echo "$port" >"$drv/unbind"
+    sleep 1
+    echo "$port" >"$drv/bind"
+    ok "Reset USB port $port."
+}
+
+# ---------- bench ------------------------------------------------------------
+cmd_bench() {
+    local dir="" mb=256
+    while (($#)); do
+        case $1 in
+            --size) mb=${2:-}; shift ;;
+            -*) die "unknown option for bench: $1" ;;
+            *) dir=$1 ;;
+        esac
+        shift
+    done
+    [[ -n $dir && -d $dir ]] || die "usage: $PROG bench FOLDER [--size MB]   (a folder on the drive to test)"
+    [[ $mb =~ ^[1-9][0-9]*$ ]] || die "--size must be a whole number of MB"
+    [[ -w $dir ]] || die "$dir is not writable"
+    local bytes=$((mb * 1048576)) free link t ws rs
+    free=$(free_bytes "$dir")
+    ((free > bytes + 16 * 1048576)) || die "not enough free space on $dir for a $mb MB test"
+
+    link=$(link_of "$dir")
+    info "Testing $dir with a $mb MB file${link:+ (link $link)}…"
+    BENCH_FILE=$(mktemp -p "$dir" .usb-turbo-bench.XXXXXX)
+    trap 'rm -f "$BENCH_FILE"' EXIT
+
+    t=$(now_ns)
+    dd if=/dev/zero of="$BENCH_FILE" bs=1M count="$mb" oflag=direct conv=fsync status=none 2>/dev/null ||
+        dd if=/dev/zero of="$BENCH_FILE" bs=1M count="$mb" conv=fsync status=none
+    ws=$(rate "$bytes" $(($(now_ns) - t)))
+
+    dd if="$BENCH_FILE" iflag=nocache count=0 status=none 2>/dev/null || true # read from the drive, not the cache
+    t=$(now_ns)
+    dd if="$BENCH_FILE" of=/dev/null bs=1M iflag=direct status=none 2>/dev/null ||
+        dd if="$BENCH_FILE" of=/dev/null bs=1M status=none
+    rs=$(rate "$bytes" $(($(now_ns) - t)))
+    rm -f "$BENCH_FILE"
+
+    printf '  write  %s/s\n  read   %s/s\n' "$(human "$ws")" "$(human "$rs")"
+}
+
+# ---------- automatic backups ------------------------------------------------
+# auto.conf: one job per line, tab-separated: LABEL, folder on the drive, then the sources.
+auto_add() {
+    local label="" to=usb-turbo-backup srcs=() s
+    while (($#)); do
+        case $1 in
+            --to) to=${2:-}; shift ;;
+            -*) die "unknown option for auto add: $1" ;;
+            *) if [[ -z $label ]]; then label=$1; else srcs+=("$1"); fi ;;
+        esac
+        shift
+    done
+    [[ -n $label && ${#srcs[@]} -gt 0 ]] || die "usage: $PROG auto add LABEL SOURCE... [--to FOLDER]"
+    [[ $label != *$'\t'* ]] || die "the label cannot contain a tab"
+    [[ -n $to && $to != /* && /$to/ != */../* && $to != *$'\t'* ]] ||
+        die "--to must be a folder inside the drive, like backups/laptop"
+    local abs=()
+    for s in "${srcs[@]}"; do
+        [[ -e $s ]] || die "no such file or folder: $s"
+        s=$(realpath -- "$s")
+        [[ $s != *$'\t'* ]] || die "source paths cannot contain a tab: $s"
+        abs+=("$s")
+    done
+
+    mkdir -p "$CONF_DIR"
+    auto_drop "$label" || true # replace an existing job for this label
+    {
+        printf '%s\t%s' "$label" "${to%/}"
+        printf '\t%s' "${abs[@]}"
+        printf '\n'
+    } >>"$AUTO_CONF"
+    ok "When a drive labelled '$label' is plugged in, ${abs[*]} will be copied into $to/ on it."
+    if ! systemctl --user is-active --quiet usb-turbo.service 2>/dev/null; then
+        info "Start watching for it with: $PROG auto enable"
+    fi
+}
+
+# auto_drop <label>: remove a job; returns 1 if there was none.
+auto_drop() {
+    [[ -f $AUTO_CONF ]] || return 1
+    local tmp
+    tmp=$(mktemp "$CONF_DIR/.auto.XXXXXX")
+    awk -F'\t' -v l="$1" '$1 != l' "$AUTO_CONF" >"$tmp"
+    if cmp -s "$tmp" "$AUTO_CONF"; then
+        rm -f "$tmp"
+        return 1
+    fi
+    mv -- "$tmp" "$AUTO_CONF"
+}
+
+auto_list() {
+    if [[ ! -s $AUTO_CONF ]]; then
+        info "No automatic backups yet. Add one with: $PROG auto add LABEL SOURCE... [--to FOLDER]"
+        return 0
+    fi
+    local label to rest
+    while IFS=$'\t' read -r label to rest; do
+        printf '%s%s%s → %s/\n' "$BOLD" "$label" "$RESET" "$to"
+        tr '\t' '\n' <<<"$rest" | sed 's/^/    /'
+    done <"$AUTO_CONF"
+}
+
+unit_file() { echo "${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/usb-turbo.service"; }
+
+auto_enable() {
+    need systemctl systemd
+    local self unit
+    self=$(realpath -- "${BASH_SOURCE[0]}")
+    unit=$(unit_file)
+    mkdir -p "$(dirname -- "$unit")"
+    cat >"$unit" <<EOF
+[Unit]
+Description=usb-turbo: back up folders when a USB drive is plugged in
+After=graphical-session.target
+
+[Service]
+ExecStart="$self" watch
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=default.target
+EOF
+    systemctl --user daemon-reload
+    systemctl --user enable --now usb-turbo.service
+    ok "Watching for drives. Logs: journalctl --user -u usb-turbo -f"
+}
+
+auto_disable() {
+    need systemctl systemd
+    systemctl --user disable --now usb-turbo.service 2>/dev/null || true
+    rm -f "$(unit_file)"
+    systemctl --user daemon-reload
+    ok "Stopped watching for drives."
+}
+
+cmd_auto() {
+    local sub=${1:-list}
+    if (($#)); then shift; fi
+    case $sub in
+        add) auto_add "$@" ;;
+        remove | rm)
+            (($# == 1)) || die "usage: $PROG auto remove LABEL"
+            auto_drop "$1" || die "no automatic backup for label '$1'"
+            ok "Removed the automatic backup for '$1'."
+            ;;
+        list | ls) auto_list ;;
+        enable) auto_enable ;;
+        disable) auto_disable ;;
+        *) die "usage: $PROG auto add|remove|list|enable|disable" ;;
+    esac
+}
+
+# run_jobs <label> <mountpoint>: run every backup job for a drive that just appeared.
+run_jobs() {
+    local label=$1 mnt=$2 jlabel jto rest srcs
+    while IFS=$'\t' read -r jlabel jto rest; do
+        [[ $jlabel == "$label" ]] || continue
+        IFS=$'\t' read -ra srcs <<<"$rest"
+        info "$(date '+%F %T') '$label' is at $mnt: backing up into $jto/"
+        if mkdir -p -- "$mnt/$jto" && (cmd_copy --notify "${srcs[@]}" "$mnt/$jto" </dev/null); then
+            info "$(date '+%F %T') backup to '$label' done"
+        else
+            warn "backup to '$label' failed"
+            desktop_notify "Backup failed" "Could not back up to '$label'. See: journalctl --user -u usb-turbo"
+        fi
+    done <"$AUTO_CONF"
+}
+
+cmd_watch() {
+    local once=false interval=5 d name fs label mnt key
+    while (($#)); do
+        case $1 in
+            --once) once=true ;;
+            --interval) interval=${2:-}; shift ;;
+            *) die "unknown option for watch: $1" ;;
+        esac
+        shift
+    done
+    [[ $interval =~ ^[1-9][0-9]*$ ]] || die "--interval must be a whole number of seconds"
+    [[ -s $AUTO_CONF ]] || die "nothing to watch for. Add a backup first: $PROG auto add LABEL SOURCE..."
+    $once || info "Watching for USB drives every ${interval}s (Ctrl+C to stop)…"
+
+    local -A handled=() # drives already backed up while they stay plugged in
+    while :; do
+        local -A present=()
+        for d in $(usb_disks); do
+            while IFS=$SEP read -r name fs label mnt; do
+                [[ -n $mnt && -n $label ]] || continue
+                key="$name|$mnt"
+                present[$key]=1
+                [[ -z ${handled[$key]:-} ]] || continue
+                handled[$key]=1
+                run_jobs "$label" "$mnt"
+            done < <(parts "$d")
+        done
+        # Forget drives that were unplugged, so they are backed up again next time.
+        for key in "${!handled[@]}"; do
+            [[ -n ${present[$key]:-} ]] || unset 'handled[$key]'
+        done
+        unset present
+        if $once; then break; fi
+        sleep "$interval"
+    done
+}
+
+# ---------- main -------------------------------------------------------------
+usage() {
+    cat <<EOF
+$PROG $VERSION — fast, safe copies to USB drives
+
+Usage: $PROG COMMAND [options]
+
+Commands:
+  devices                     List USB drives: link speed, filesystems and warnings (default)
+  copy SOURCE... DEST         Copy with progress. Run it again to resume. Flushes the cache at the end.
+      -n, --dry-run           Only show what would be copied
+      --verify                Re-read the copies from the drive and compare checksums
+      --notify                Desktop notification when done
+  eject DEVICE|FOLDER         Flush, unmount and power off a USB drive
+  bench FOLDER [--size MB]    Measure the drive's real write and read speed (default 256 MB)
+  reset DEVICE|PORT           Reset a stuck USB port (needs root). Options: --dry-run, --force
+
+  auto add LABEL SOURCE... [--to FOLDER]
+                              Back up SOURCEs whenever a drive with this label is plugged in
+  auto list | remove LABEL    Show or remove automatic backups
+  auto enable | disable       Start or stop watching for drives (systemd user service)
+  watch [--once]              Run the automatic backups in the foreground
+
+  version, help
+
+Examples:
+  $PROG devices
+  $PROG copy ~/Videos/trip /media/\$USER/STICK --verify
+  $PROG eject /media/\$USER/STICK
+  $PROG auto add BACKUP ~/Documents ~/Pictures --to laptop && $PROG auto enable
+EOF
+}
+
+main() {
+    local cmd=${1:-devices}
+    if (($#)); then shift; fi
+    case $cmd in
+        devices | ls) cmd_devices "$@" ;;
+        copy | cp) cmd_copy "$@" ;;
+        eject) cmd_eject "$@" ;;
+        bench) cmd_bench "$@" ;;
+        reset) cmd_reset "$@" ;;
+        auto) cmd_auto "$@" ;;
+        watch) cmd_watch "$@" ;;
+        version | --version | -V) echo "$PROG $VERSION" ;;
+        help | -h | --help) usage ;;
+        *) usage >&2; die "unknown command: $cmd" ;;
+    esac
+}
+
+main "$@"

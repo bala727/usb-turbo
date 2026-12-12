@@ -1,0 +1,29 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v5
+      - name: ShellCheck
+        run: shellcheck -x usb-turbo install.sh tests/test.sh
+      - name: Tests
+        run: bash tests/test.sh
+      - name: Install (user) and smoke test
+        run: |
+          bash install.sh --user
+          ~/.local/bin/usb-turbo version
+          ~/.local/bin/usb-turbo help
+          ~/.local/bin/usb-turbo devices || [ $? -eq 1 ]   # no USB drives on CI runners
+          mkdir -p /tmp/dest && ~/.local/bin/usb-turbo copy --verify README.md /tmp/dest
+          ~/.local/bin/usb-turbo bench /tmp/dest --size 8
